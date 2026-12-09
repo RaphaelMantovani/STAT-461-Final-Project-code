@@ -1,0 +1,400 @@
+---
+title: "STAT 461 - Final Project"
+author: "Raphael Mantovani"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: hide
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+library(tidyverse)
+library(quantmod)
+library(tseries)
+library(fBasics)
+library(fGarch)
+library(forecast)
+library(TSA)
+library(kableExtra)
+```
+
+# Data collection
+
+## Loading the Walmart dataset
+
+We get the Walmart daily adjusted closing stock price from January 1, 2020 to December 7, 2025. We use the `quantmod` package to download the raw data and then adjust it to get the desired format.
+
+```{r}
+walmart <- getSymbols(
+  "WMT",
+  src = "yahoo",
+  from = "2020-01-01",
+  to = "2025-12-07",
+  auto.assign = FALSE
+)
+
+wmt_adj <- Ad(walmart)
+```
+
+## Visualizing the data
+
+Below we visualize the time series for the adjusted closing stock price for Walmart across the period of interest. During the Covid pandemic, the data suggests that the stock price mostly varied around a constant mean. However, From 2022 onward, the trajectory follows an exponential-like growth. This suggests a nonstationary trend in the data, which will need to be accounted for when modeling.
+
+```{r}
+plot(wmt_adj, main = "Walmart adjusted closing price", ylab = "Adjusted stock price ($)")
+```
+
+## Compute daily log returns
+
+In volatility analysis, we generally work in the framework that the daily log returns of a stock can be modeled as a linear combination of the conditional mean and conditional variance functions. Therefore, let $P_t$ denote the adjusted closing stock price. We take $p_t = \log P_t$ and let $r_t = \nabla p_t = p_t - p_{t-1}$. We compute $r_t$ and plot it below.
+
+
+```{r}
+wmt_log <- log(wmt_adj)
+wmt_logdiff <- na.omit(diff(wmt_log))
+plot(wmt_logdiff, main = "Walmart daily returns", ylab = expression("Log daily return"))
+```
+
+# Select ARIMA model
+
+In this section, we explore the best model for the conditional mean of $r_t$. Notice that fitting an $\operatorname{ARMA}(p,q)$ to $r_t$ is equivalent to fitting an $\operatorname{ARIMA}(p,1,q)$ to $p_t$. Since we assume
+
+$$
+r_t = \mu_t +a_t= \mu_t +\sigma_t\varepsilon_t,
+$$
+
+this section is focused on estimating $\mu_t$, where
+
+$$
+\mu_t = \mathbb{E}[r_t|\mathcal{F}_{t-1}],
+$$
+
+with $\mathcal{F}_{t-1}$ denoting the information set available until time $t-1$.
+
+The sequence of necessary tests for ARIMA specification is discussed in this section.
+
+## Stationarity tests
+
+Now that we have the daily returns, we must check for stationarity to determine whether we must further transform them. To do so, we visualize the autocorrelation function (ACF) and run a Ljung-Box test.
+
+From Section 1.3, the differenced time series indicates a stationary behavior with constant mean zero. We now visualize its ACF. We see that the ACF shows no highly significant autocorrelations. While a few of the lags sligthly cross the significance thresholds, this is not alarming since we are running multiple tests and such results can arise from sample variability.
+
+```{r}
+acf(wmt_logdiff, main = "ACF for log daily returns")
+```
+
+The ADF test on the differenced log prices shown below supports the results from the ACF plot. We reject the null hypothesis that the series has a unit root at the 0.05 $\alpha$ level ($p < 0.01$), giving additional evidence that the transformed time series is stationary.
+
+```{r}
+adf.test(wmt_logdiff, alternative='stationary')
+```
+
+## Identifying model order
+
+Since we've determined that $r_t$ is stationary, let our model for it be an $\operatorname{ARMA}(p,q)$. Now, we are interested in discovering the appropriate values for $p$, the autoregressive order, and $q$, the moving average order.
+
+### ACF, PACF, EACF
+
+We first observe the PACF and the ACF again for the chosen model.
+
+```{r}
+par(mfrow = c(1, 2))
+
+acf(wmt_logdiff, lag.max = 30, main='ACF')
+pacf(wmt_logdiff, lag.max = 30, main='PACF')
+
+par(mfrow = c(1, 1))
+```
+
+We see that the ACF and the PACF are very similar and don't demonstrate any immediately clear pattern that suggests an ideal MA or AR model. We now look at  the extended ACF (EACF) to find some potential model orders.
+
+```{r}
+eacf(wmt_logdiff)
+```
+
+### Order selection and parameter estimation
+
+The EACF doesn't give a clear model choice, but highlights some that are worth testing. We will evaluate the nine possible combinations of AR and MA parameters ranging from 0 to 2. The block below fits each such model to the data and calculates AIC and BIC.
+
+```{r}
+models <- list(
+  arima(wmt_logdiff, order = c(0, 0, 0)),
+  arima(wmt_logdiff, order = c(1, 0, 0)),
+  arima(wmt_logdiff, order = c(2, 0, 0)),
+  arima(wmt_logdiff, order = c(0, 0, 1)),
+  arima(wmt_logdiff, order = c(0, 0, 2)),
+  arima(wmt_logdiff, order = c(1, 0, 1)),
+  arima(wmt_logdiff, order = c(1, 0, 2)),
+  arima(wmt_logdiff, order = c(2, 0, 1)),
+  arima(wmt_logdiff, order = c(2, 0, 2))
+)
+
+orders <- c(
+  "(0,0,0)", "(1,0,0)", "(2,0,0)",
+  "(0,0,1)", "(0,0,2)", "(1,0,1)",
+  "(1,0,2)", "(2,0,1)", "(2,0,2)"
+)
+
+model_comparison <- data.frame(
+  Order = orders,
+  AIC = sapply(models, AIC),
+  BIC = sapply(models, BIC)
+)
+
+model_comparison <- model_comparison[order(model_comparison$BIC), ]
+
+kable(model_comparison)
+```
+
+We see that the BIC suggests the best fit among the candidate models is letting $p=q=0$. While the AIC suggests the best model to be the most complex one with $p=q=2$, we see that the performance is very similar across the models. By the principle of parsimony, we select the $\operatorname{ARMA}(0,0)$ to model $r_t$. That is, under the $\operatorname{ARMA}(0,0)$ framework,
+
+$$
+r_t = \eta + \zeta_t
+$$
+
+where $\eta$ is constant and $\zeta_t$ is white noise. We estimate $\eta$ below.
+
+```{r}
+wn_model <- arima(wmt_logdiff, order=c(0,0,0))
+wn_model$coef
+```
+
+We see that $\hat \eta$ is very close to zero, so the ARMA framework would suggest $r_t$ is almost just white noise. However, this is not exactly appropriate, as we will see by analyzing the residuals. 
+
+### Residual analysis
+
+Now that we have the fitted model for the daily log returns, we evaluate the residuals to verify the selected model is appropriate. Since the fitted model is a constant mean that is near zero, the residuals behave almost exactly like the $r_t$ process that has already been observed above. We demonstrate this by looking at the time series for the residuals below.
+
+```{r}
+# code copied from Chapter 4 code
+res = residuals(wn_model, standardize = T)
+
+plot(res, main="Residual time series", ylab="Error (log price)")
+```
+
+Inspecting the ACF below we see no clear pattern in the autocorrelations for the residuals. Since few lags show significant correlation, which still is not very extreme nor prevalent at smaller lags, the ACF supports the assumption that the error is mostly uncorrelated.
+
+```{r}
+acf(res, main = 'Residual ACF')
+```
+
+We also look at the QQ-plot for our residuals below. While the majority of the data aligns with the theoretical quantiles, we see strong deviation on both tails. This is common for financial time series since they are generally leptokurtic with respect to the normal distribution. A a t-distribution centered at zero could be more appropriate to model the residuals.
+
+```{r}
+qqnorm(res, main='Residuals QQ-plot')
+qqline(res)
+```
+
+Finally, we look at the ACF for the squared residuals for the fitted model. We can see significant correlation across multiple lags in the ACF below, suggesting that volatility analysis is needed for this time series. Additionally, the slowly decaying pattern rather than a sharp cut off suggests that a GARCH model is favorable over an ARCH model for this data.
+
+```{r}
+acf(res^2, main='ACF of squared residuals')
+```
+
+```{r}
+Box.test(res, lag = 20, type = "Ljung-Box")
+```
+
+Running a Ljung-Box test on the residuals rejects the null hypothesis for no autocorrelation in the residuals at the 0.05 $\alpha$ level ($p=0.006$). However, the Ljung-Box test assumes i.i.d., which we can see is not holding for the residuals from the ACF for the squared residuals. The high correlation values at smaller lags suggest volatility clustering in the data, highlighting its conditional heteroskedasticity. Considering all tested higher order models had similar performance, this does not undermine our choice of a constant mean model for $\mu_t$ and allows us to proceed modeling $r_t$ with a GARCH model so that final conclusions of the model fit can be made.
+
+# Select GARCH model
+
+Now that our analysis of the ARIMA fit for $r_t$ is done, we proceed to testing a GARCH model for $r_t$. Since our ARIMA model suggested a constant mean for $r_t$, we can proceed to model it as
+
+$$
+r_t = \mu + \sigma_t \varepsilon_t.
+$$
+
+## GARCH fitting
+
+From the squared residuals from section 2.2.3, we have already seen that GARCH seems more appropriate than an ARCH model for the data. We start by testing the $\operatorname{GARCH}(1,1)$ since it has shown to be accurate for most financial data. However, we also compare the performance with $\operatorname{ARCH}(1)$ and $\operatorname{GARCH}(2,1)$ models so that we evaluate different candidates.
+
+```{r}
+garch11_model <-  garchFit(~ garch(1,1), data = wmt_logdiff, trace = F)
+
+arch1_model <-  garchFit(~ garch(1,0), data = wmt_logdiff, trace = F)
+
+specs <- list("ARCH(1)" = c(1,0), "GARCH(1,1)" = c(1,1), "GARCH(2,1)" = c(2,1))
+
+fits <- lapply(specs, function(s) {
+  garchFit(as.formula(sprintf("~ garch(%d,%d)", s[1], s[2])),
+           data = wmt_logdiff, trace = FALSE)
+})
+
+tab <- do.call(rbind, lapply(names(fits), function(nm) {
+  g  <- fits[[nm]]
+  z  <- residuals(g, standardize = TRUE)
+  cf <- coef(g)
+  data.frame(
+    Model   = nm,
+    LogLik  = -g@fit$llh,
+    AIC     = unname(g@fit$ics["AIC"]),
+    BIC     = unname(g@fit$ics["BIC"]),
+    LB_z    = Box.test(z,   lag = 20, type = "Ljung-Box")$p.value,
+    LB_z2   = Box.test(z^2, lag = 20, type = "Ljung-Box")$p.value
+    )
+}))
+kable(tab, digits = 3)
+```
+
+As can be seen from our results, the $\operatorname{GARCH}(1,1)$ model shows the best performance, minimizing AIC and BIC across the three options. However, we see that all three models achieve similar results. The Ljung-Box test on the residuals and the squared residuals of all three models fails to reject the null hypothesis of no autocorrelation at the 0.05 $\alpha$ level, suggesting the models remove correlation across lags.
+
+Given the $\operatorname{GARCH}(1,1)$ is the best performing model and the $\operatorname{ARCH}(1)$ the most parsimonious, we study the residuals for both models.
+
+## Parameter estimation and residual analysis
+
+### GARCH(1,1)
+
+The estimated $\operatorname{GARCH}(1,1)$ model gives us the parameters below.
+
+```{r}
+coef(garch11_model)
+```
+
+Hence, our model for $r_t$ is
+
+$$
+r_t = 0.0008 + \sigma_t \varepsilon_t, \qquad \text{where} \qquad \sigma_t^2 = 2.5\times10^{-5}+0.0905a_{t-1}^2+0.7853\sigma_{t-1}^2.
+$$
+
+Given we have run Ljung-Box test on the residuals, now we evaluate their distribution and ACF.
+
+```{r}
+res_g = residuals(garch11_model, standardize = T)
+
+par(mfrow = c(1,3))
+
+acf(res_g, main='ACF residuals')
+acf(res_g^2, main ='ACF squared-residuals')
+acf(abs(res_g), main='ACF abs. residuals') 
+
+par(mfrow=c(1,1))
+
+```
+
+Looking at the ACF for the residuals, their squares, and their absolute values, we have no signs of significant correlation in the residuals. This suggests that the model is appropriate for the data and that the remaining variation is mostly due to sample variability. These results support the claim that both the variance and the zero mean for the residuals are constant, indicating they are white noise.
+
+Finally, we test for normality of the residuals. As shown by the QQ-plot and the KS test below, the residuals do not seem to follow a normal distribution. The KS test gives overwhelming evidence ($p<10^{-5}$) at the 0.05 $\alpha$ level that the residuals are not normally distributed. The QQ-plot indicates that the tails of the residuals are thicker than that of the normal distribution (i.e. it is leptokurtic to it), which is common for financial data.
+
+```{r}
+qqnorm(res_g, main='GARCH residual QQ-plot'); qqline(res_g) 
+ks.test(res_g, "pnorm")
+```
+
+### ARCH(1)
+
+The estimated $\operatorname{ARCH}(1)$ model gives us the parameters below.
+
+```{r}
+coef(arch1_model)
+```
+
+Hence, our model for $r_t$ is
+
+$$
+r_t = 0.0009 + \sigma_t \varepsilon_t, \qquad \text{where} \qquad \sigma_t^2 = 1.6\times10^{-4}+0.2253a_{t-1}^2.
+$$
+
+Given we have run Ljung-Box test on the residuals, now we evaluate their distribution and ACF.
+
+```{r}
+res_a = residuals(arch1_model, standardize = T)
+
+par(mfrow = c(1,3))
+
+acf(res_a, main='ACF residuals')
+acf(res_a^2, main ='ACF squared-residuals')
+acf(abs(res_a), main='ACF abs. residuals') 
+
+par(mfrow=c(1,1))
+
+```
+
+Looking at the ACF for the residuals, they appear to be mostly uncorrelated. However, when looking at the ACF for their squares and especially their absolute values, we see signs of significant positive correlation, suggesting there might still be some lingering conditional heteroskedasticity in the model. Along with the model comparison results from Section 3.1, this supports our choice of proceeding with the $\operatorname{GARCH}(1,1)$ model for the Walmart daily returns.
+
+# Forecasting 
+
+Now that we have selected the $\operatorname{GARCH}(1,1)$ model for the data, we  make 10-step ahead forecasts for the data. As a reminder, the final chosen model is
+
+$$
+r_t = 0.0008 + \sigma_t \varepsilon_t, \qquad \text{where} \qquad \sigma_t^2 = 2.5\times10^{-5}+0.0905a_{t-1}^2+0.7853\sigma_{t-1}^2.
+$$
+
+We first show the predictions directly for the daily log returns 10 steps into the future. As can be seen, the predictions lie near zero with an almost constant 95% forecast interval. This is expected since our final model yielded a near-zero constant mean.
+
+```{r}
+fc <- predict(garch11_model, n.ahead = 10,plot=TRUE,nx=60)
+```
+
+Since we are concerned with also predicting the true stock price at each time, we convert our log returns to the forecasted stock price at each day and compare it to the true stock price in the 10 next days (notice that we capture through December 21, 2025 since we must get 10 days in which the stock market was open). While the comparison is not perfect since the days that the data is available are not evenly spaced, this gives us a good understanding of whether the fitted model is useful to make predictions.
+
+```{r}
+# load true data with final days
+wmt_final <- getSymbols(
+  "WMT",
+  src = "yahoo",
+  from = "2025-11-01",
+  to = "2025-12-21",
+  auto.assign = FALSE
+)
+
+wmt_final <- Ad(wmt_final)
+
+origin_date <- max(index(wmt_adj))
+P_T <- as.numeric(tail(wmt_adj, 1))
+
+# compute price forecasts
+c_mean <- cumsum(fc$meanForecast)
+c_sd <- sqrt(cumsum(fc$standardDeviation^2))
+price_fc <- data.frame(
+  h     = 1:10,
+  point = P_T * exp(c_mean),
+  lower = P_T * exp(c_mean - 1.96 * c_sd),
+  upper = P_T * exp(c_mean + 1.96 * c_sd)
+)
+
+# get values for the next available days
+actual <- wmt_final[index(wmt_final) > origin_date]
+actual <- head(actual, 10)
+hist <- wmt_final[index(wmt_final) <= origin_date]
+
+# plot predictions
+plot_df <- price_fc
+plot_df$date <- index(actual)
+plot_df$actual <- as.numeric(actual)
+
+hist_df <- data.frame(date = index(hist), price = as.numeric(hist))
+origin_row <- data.frame(date = origin_date, point = P_T, lower = P_T, upper = P_T)
+band_df <- rbind(origin_row, plot_df[, c("date", "point", "lower", "upper")])
+
+pred_plot <- ggplot() +
+  geom_line(data = hist_df, aes(date, price), color = "black") +
+  geom_ribbon(data = band_df, aes(date, ymin = lower, ymax = upper),
+              fill = "steelblue", alpha = 0.25) +
+  geom_line(data = band_df, aes(date, point, linetype = "Forecast"),
+            color = "steelblue", linewidth = 1) +
+  geom_line(data = plot_df, aes(date, actual, linetype = "Actual"), color = "black") +
+  geom_point(data = plot_df, aes(date, actual), color = "black", size = 1.5) +
+  geom_vline(xintercept = origin_date, linetype = "dotted") +
+  scale_linetype_manual(name = NULL, values = c(Forecast = "solid", Actual = "dashed")) +
+  labs(title = "WMT: 10-step forecast",
+       subtitle = "GARCH(1,1); shaded band = 95% prediction interval",
+       x = NULL, y = "Adjusted close price ($)") +
+  theme_minimal()
+
+pred_plot
+```
+
+As shown by the plot above, the true values for the subsequent terms in the time series indeed fall within the 95% prediction intervals of the fitted $\operatorname{GARCH}(1,1)$ model. Although the true data has a more unstable pattern than the predicted one, this shows the proposed model, despite being simple, can accurately capture the variability in the data.
+
+# Conclusion
+
+In conclusion, we developed a thorough analysis of the Walmart stock price from January, 2020 to December, 2025. By experimenting with different models and assessing their adequacy, we were able to identify the $\operatorname{GARCH}(1,1)$ model as a good fit for the data. The efficacy of the proposed model is supported by the analysis of its residuals and its success in capturing future variability in the data. This is consistent with other results in financial modeling, which have demonstrated the $\operatorname{GARCH}(1,1)$ as a highly versatile model for daily returns.
+
+
